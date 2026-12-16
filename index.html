@@ -1,0 +1,85 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Windows SOC Detection Lab</title><style>
+*{box-sizing:border-box}body{margin:0;background:#101827;color:#edf4ff;font:16px/1.55 system-ui,sans-serif}main{max-width:1120px;margin:auto;padding:38px 20px}header{padding:26px;background:#18263d;border-radius:16px}h1{font-size:clamp(2rem,6vw,3.5rem);margin:0;letter-spacing:-.05em}h2{margin-top:0}p{color:#bccee1}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:12px;margin:18px 0}section{background:#172235;border:1px solid #344763;border-radius:14px;padding:18px;margin-bottom:12px}article{border-top:1px solid #344763;padding-top:12px}table{width:100%;border-collapse:collapse;text-align:left}th,td{padding:7px;border-bottom:1px solid #344763}a,th{color:#83ebd4}button,select{background:#243857;color:#fff;font:inherit;border:1px solid #6b85a8;border-radius:7px;padding:7px 10px}button{cursor:pointer}button:focus-visible,select:focus-visible{outline:3px solid #83ebd4;outline-offset:2px}label{margin-right:5px}pre{white-space:pre-wrap}</style></head><body><main><header><h1>Windows SOC Detection Lab</h1><p>Investigate synthetic Windows events, review alerts, and verify three detection rules.</p><label for="scenario">Event scenario</label><select id="scenario"><option value="mixed">Mixed activity</option><option value="baseline">Benign baseline</option></select></header>
+<div class="grid"><section><h2>Failed logins by IP</h2><table><thead><tr><th scope="col">Source</th><th scope="col">Failures</th></tr></thead><tbody id="ips"></tbody></table></section><section><h2>Top processes</h2><table><thead><tr><th scope="col">Image</th><th scope="col">Starts</th></tr></thead><tbody id="processes"></tbody></table></section><section><h2>New accounts</h2><table><thead><tr><th scope="col">Account</th><th scope="col">Host</th><th scope="col">Approved</th></tr></thead><tbody id="accounts"></tbody></table></section></div>
+<section><h2 id="alertTitle">Detection alerts</h2><div id="alerts" aria-live="polite"></div></section><section><h2>Rule validation</h2><button id="validate">Run validation</button><pre id="results" aria-live="polite"></pre></section></main><script>
+const baseline = [
+  {id:4625,minute:1,ip:'192.0.2.10'}, {id:4625,minute:16,ip:'192.0.2.10'},
+  {id:4688,process:'explorer.exe',host:'WS-01'}, {id:4688,process:'explorer.exe',host:'WS-02'},
+  {id:4688,process:'powershell.exe',host:'WS-02',encoded:false},
+  {id:4720,account:'helpdesk-temp',host:'WS-02',local:true,approved:true}
+];
+const indicators = [
+  ...[2,3,5,8,12].map(minute => ({id:4625,minute,ip:'198.51.100.24'})),
+  {id:4688,process:'powershell.exe',host:'WS-01',encoded:true},
+  {id:4720,account:'temp-ops',host:'WS-01',local:true,approved:false}
+];
+const rules = {
+  T1110:['Possible brute force','https://attack.mitre.org/techniques/T1110/','Check targeted accounts and nearby successful logons. A shared source may represent multiple legitimate users.'],
+  'T1059.001':['PowerShell with encoded-command indicator','https://attack.mitre.org/techniques/T1059/001/','Review the parent process, script telemetry, and approved automation. The indicator alone does not establish malicious activity.'],
+  'T1136.001':['Unapproved local account creation','https://attack.mitre.org/techniques/T1136/001/','Verify the creator, change ticket, and any subsequent group membership changes.']
+};
+function detect(events) {
+  const alerts = [];
+  const byIP = Map.groupBy(events.filter(event => event.id === 4625 && event.ip), event => event.ip);
+  for (const [ip, failures] of byIP) {
+    const times = failures.map(event => event.minute).sort((a,b) => a-b);
+    if (times.some((start,index) => index+4<times.length && times[index+4]-start<=10)) {
+      alerts.push(['T1110',ip + ' had at least five failures within ten minutes.']);
+    }
+  }
+  for (const event of events) {
+    if (event.id===4688 && /^(?:powershell|pwsh)\.exe$/i.test(event.process) && event.encoded===true) {
+      alerts.push(['T1059.001',event.process + ' on ' + event.host]);
+    }
+    if (event.id===4720 && event.local===true && event.approved===false) {
+      alerts.push(['T1136.001',event.account + ' on ' + event.host]);
+    }
+  }
+  return alerts;
+}
+const get = id => document.getElementById(id);
+function counts(events,field) {
+  return [...Map.groupBy(events,event=>event[field])].map(([name,group])=>[name,group.length]).sort((a,b)=>b[1]-a[1]);
+}
+function table(id, rows) {
+  get(id).replaceChildren(...rows.map(values=>{
+    const row=document.createElement('tr');
+    for(const value of values) row.insertCell().textContent=value;
+    return row;
+  }));
+}
+function render() {
+  const events=get('scenario').value==='mixed'?[...baseline,...indicators]:baseline;
+  table('ips',counts(events.filter(e=>e.id===4625),'ip'));
+  table('processes',counts(events.filter(e=>e.id===4688),'process'));
+  table('accounts',events.filter(e=>e.id===4720).map(e=>[e.account,e.host,e.approved?'Yes':'No']));
+  const alerts=detect(events);
+  get('alertTitle').textContent='Detection alerts ('+alerts.length+')';
+  get('alerts').replaceChildren();
+  if(!alerts.length) get('alerts').textContent='No alerts for this scenario.';
+  for(const [id,evidence] of alerts) {
+    const [name,url,triage]=rules[id];
+    const item=document.createElement('article');
+    const heading=document.createElement('h3');
+    const link=document.createElement('a');
+    link.href=url; link.textContent=id+' · '+name; heading.append(link);
+    const details=document.createElement('p'); details.textContent=evidence+' '+triage;
+    item.append(heading,details); get('alerts').append(item);
+  }
+}
+get('scenario').onchange=render;
+get('validate').onclick=()=>{
+  const mixed=detect([...baseline,...indicators]).map(([id])=>id);
+  const outside=[1,2,3,4,12].map(minute=>({id:4625,minute,ip:'203.0.113.7'}));
+  const splitSource=indicators.slice(0,5).map((event,index)=>({...event,ip:index<3?'192.0.2.1':'192.0.2.2'}));
+  const cases=[
+    ['Mixed scenario produces exactly the three mapped alerts',mixed.length===3&&Object.keys(rules).every(id=>mixed.includes(id))],
+    ['Benign baseline produces no alerts',detect(baseline).length===0],
+    ['Five failures spread over eleven minutes produce no burst alert',detect(outside).length===0],
+    ['Failures across different sources do not combine',detect(splitSource).length===0],
+    ['A non-local account event produces no local-account alert',detect([{id:4720,local:false,approved:false}]).length===0],
+    ['Routine PowerShell without the indicator produces no process alert',detect([{id:4688,process:'powershell.exe',encoded:false}]).length===0]
+  ];
+  get('results').textContent=cases.map(([name,passed])=>(passed?'PASS':'FAIL')+' · '+name).join('\n');
+};
+render();</script></body></html>
